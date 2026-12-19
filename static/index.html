@@ -1,0 +1,142 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TikTok Grabber</title>
+<link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:wght@500;700&family=IBM+Plex+Sans:wght@400;500&display=swap" rel="stylesheet">
+<style>
+:root{--bg:#eceff3;--panel:#fff;--ink:#12202e;--mute:#5d6b79;--line:#d3dae2;--accent:#0b57ff;--on:#fff;--bad:#b3261e}
+@media (prefers-color-scheme:dark){:root{--bg:#0d141b;--panel:#16202a;--ink:#e8eef4;--mute:#92a1b0;--line:#27343f;--accent:#5b8cff;--on:#0d141b;--bad:#ff8a80}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:400 16px/1.5 "IBM Plex Sans",system-ui,sans-serif}
+main{max-width:1000px;margin:0 auto;padding:28px 16px 80px}
+h1{font:700 clamp(28px,5vw,44px)/1.05 "Bricolage Grotesque",sans-serif;margin:0 0 6px;letter-spacing:-.02em}
+.sub{color:var(--mute);margin:0 0 22px}
+form{display:flex;gap:8px}
+input{flex:1;min-width:0;padding:14px 16px;font:inherit;color:var(--ink);background:var(--panel);border:1.5px solid var(--line);border-radius:10px}
+input:focus-visible,button:focus-visible,.card:focus-visible{outline:3px solid var(--accent);outline-offset:2px}
+button{font:500 16px "IBM Plex Sans",sans-serif;padding:0 20px;border:0;border-radius:10px;background:var(--accent);color:var(--on);cursor:pointer}
+button.ghost{background:transparent;color:var(--ink);border:1.5px solid var(--line);padding:10px 16px}
+button:disabled{opacity:.55;cursor:wait}
+#status{margin:18px 0;color:var(--mute)}
+#status.err{color:var(--bad)}
+#bar{display:none;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin:16px 0;padding:14px 16px;background:var(--panel);border:1.5px solid var(--line);border-radius:10px}
+#bar h2{font:700 22px "Bricolage Grotesque",sans-serif;margin:0}
+#bar .row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+#bar button{padding:10px 16px}
+#grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:12px}
+.card{position:relative;background:var(--panel);border:1.5px solid var(--line);border-radius:8px;overflow:hidden;cursor:pointer;text-align:left;padding:0;color:var(--ink)}
+.card.sel{border-color:var(--accent);box-shadow:0 0 0 2px var(--accent)}
+.thumb{aspect-ratio:9/16;background:var(--line) center/cover no-repeat}
+.meta{padding:8px 10px;font-size:13px;color:var(--mute);display:flex;justify-content:space-between;gap:6px}
+.meta span:first-child{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--ink)}
+.dl{position:absolute;top:8px;right:8px;padding:6px 10px;font-size:13px}
+.tick{position:absolute;top:8px;left:8px;width:22px;height:22px;border-radius:50%;background:var(--panel);border:2px solid var(--line)}
+.sel .tick{background:var(--accent);border-color:var(--accent)}
+.note{margin-top:32px;color:var(--mute);font-size:13px;max-width:64ch}
+</style>
+</head>
+<body>
+<main>
+  <h1>TikTok Grabber</h1>
+  <p class="sub">Search a username, then download videos one by one or all together.</p>
+  <form id="f">
+    <input id="q" placeholder="Username, e.g. khaby.lame" autocomplete="off" autocapitalize="off" aria-label="TikTok username" required>
+    <button id="go">Search</button>
+  </form>
+  <div id="status" role="status"></div>
+  <div id="bar">
+    <h2 id="name"></h2>
+    <div class="row">
+      <span id="count" style="color:var(--mute)"></span>
+      <button class="ghost" id="toggle">Select all</button>
+      <button id="dlsel">Download selected</button>
+      <button id="dlall">Download all</button>
+    </div>
+  </div>
+  <div id="grid"></div>
+  <p class="note">Only public profiles load. Download videos you own or have permission to use, and credit the creator when you share.</p>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+let videos = [], picked = new Set();
+
+function status(msg, err){ const s=$("status"); s.textContent=msg||""; s.className=err?"err":""; }
+function fmt(n){ return n==null?"":Intl.NumberFormat("en",{notation:"compact"}).format(n); }
+
+async function save(res, fallback){
+  if(!res.ok){ let m="Download failed."; try{ m=(await res.json()).detail||m }catch(e){} throw new Error(m); }
+  const cd=res.headers.get("content-disposition")||"";
+  const nm=(cd.match(/filename\*?=(?:UTF-8'')?"?([^";]+)"?/i)||[])[1]||fallback;
+  const url=URL.createObjectURL(await res.blob());
+  const a=document.createElement("a"); a.href=url; a.download=decodeURIComponent(nm); a.click();
+  setTimeout(()=>URL.revokeObjectURL(url),5000);
+}
+
+async function downloadOne(v, btn){
+  btn.disabled=true; btn.textContent="Saving…";
+  try{ await save(await fetch("/api/download?url="+encodeURIComponent(v.url)), v.id+".mp4"); btn.textContent="Saved"; }
+  catch(e){ status(e.message,true); btn.textContent="Retry"; }
+  btn.disabled=false;
+}
+
+async function downloadMany(list, btn){
+  if(!list.length) return status("Select at least one video.",true);
+  const old=btn.textContent; btn.disabled=true; btn.textContent="Preparing ZIP…";
+  status(`Downloading ${list.length} videos. This can take a few minutes.`);
+  try{
+    const res=await fetch("/api/zip",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({urls:list.map(v=>v.url)})});
+    await save(res,"videos.zip"); status("ZIP saved.");
+  }catch(e){ status(e.message,true); }
+  btn.disabled=false; btn.textContent=old;
+}
+
+function sync(){
+  $("count").textContent=`${picked.size} of ${videos.length} selected`;
+  $("toggle").textContent=picked.size===videos.length?"Clear":"Select all";
+  document.querySelectorAll(".card").forEach(c=>c.classList.toggle("sel",picked.has(c.dataset.id)));
+}
+
+function render(){
+  const g=$("grid"); g.innerHTML="";
+  videos.forEach(v=>{
+    const c=document.createElement("div"); c.className="card"; c.tabIndex=0; c.dataset.id=v.id;
+    const t=document.createElement("div"); t.className="thumb";
+    if(v.thumb) t.style.backgroundImage=`url("/api/thumb?u=${encodeURIComponent(v.thumb)}")`;
+    const m=document.createElement("div"); m.className="meta";
+    const a=document.createElement("span"); a.textContent=v.title||"Video";
+    const b=document.createElement("span"); b.textContent=fmt(v.views);
+    m.append(a,b);
+    const tick=document.createElement("i"); tick.className="tick";
+    const d=document.createElement("button"); d.className="dl"; d.textContent="Download";
+    d.onclick=e=>{ e.stopPropagation(); downloadOne(v,d); };
+    const flip=()=>{ picked.has(v.id)?picked.delete(v.id):picked.add(v.id); sync(); };
+    c.onclick=flip; c.onkeydown=e=>{ if(e.key===" "||e.key==="Enter"){ e.preventDefault(); flip(); } };
+    c.append(t,m,tick,d); g.append(c);
+  });
+  sync();
+}
+
+$("f").onsubmit=async e=>{
+  e.preventDefault();
+  const q=$("q").value.trim(); if(!q) return;
+  $("go").disabled=true; $("bar").style.display="none"; $("grid").innerHTML=""; picked.clear();
+  status("Loading profile…");
+  try{
+    const res=await fetch("/api/profile?username="+encodeURIComponent(q));
+    const data=await res.json();
+    if(!res.ok) throw new Error(data.detail||"Search failed.");
+    videos=data.videos.filter(v=>v.url);
+    if(!videos.length) throw new Error("No public videos found for this user.");
+    $("name").textContent="@"+data.username; $("bar").style.display="flex";
+    status(""); render();
+  }catch(err){ status(err.message,true); }
+  $("go").disabled=false;
+};
+$("toggle").onclick=()=>{ picked.size===videos.length?picked.clear():videos.forEach(v=>picked.add(v.id)); sync(); };
+$("dlsel").onclick=e=>downloadMany(videos.filter(v=>picked.has(v.id)),e.target);
+$("dlall").onclick=e=>downloadMany(videos,e.target);
+</script>
+</body>
+</html>
